@@ -6,6 +6,8 @@ from astrapy import DataAPIClient
 from astrapy.constants import VectorMetric
 from astrapy.info import CollectionDefinition
 
+from vectordb_bench.backend.filter import Filter, FilterOp
+
 from ..api import VectorDB
 from .config import AstraDBIndexConfig
 
@@ -17,6 +19,8 @@ class AstraDBError(Exception):
 
 
 class AstraDB(VectorDB):
+    supported_filter_types: list[FilterOp] = [FilterOp.NonFilter, FilterOp.NumGE]
+
     def __init__(
         self,
         dim: int,
@@ -45,6 +49,7 @@ class AstraDB(VectorDB):
         self.client = None
         self.db = None
         self.collection = None
+        self.search_filter = None
 
         # Initialize and drop collection if needed
         temp_client = DataAPIClient(self.db_config["token"])
@@ -113,9 +118,11 @@ class AstraDB(VectorDB):
         """Insert embeddings into AstraDB"""
 
         # Prepare documents in bulk
+        # Store numeric id field separately to support NumGE filtering
         documents = [
             {
                 "_id": str(id_),
+                self.id_field: id_,
                 "$vector": embedding,
             }
             for id_, embedding in zip(metadata, embeddings, strict=False)
@@ -129,33 +136,31 @@ class AstraDB(VectorDB):
             log.exception("Error inserting embeddings")
             return 0, e
 
+    def prepare_filter(self, filters: Filter):
+        if filters.type == FilterOp.NonFilter:
+            self.search_filter = None
+        elif filters.type == FilterOp.NumGE:
+            self.search_filter = {self.id_field: {"$gte": filters.int_value}}
+        else:
+            msg = f"Unsupported filter type for AstraDB: {filters.type}"
+            raise ValueError(msg)
+
     def search_embedding(
         self,
         query: list[float],
         k: int = 100,
-        filters: dict | None = None,
         **kwargs,
     ) -> list[int]:
         """Search for similar vectors"""
 
-        # Build filter if specified
-        search_filter = None
-        if filters:
-            log.info(f"Applying filter: {filters}")
-            search_filter = {
-                self.id_field: {"$gte": filters["id"]},
-            }
-
-        # Perform vector search
         try:
             results = self.collection.find(
-                filter=search_filter,
+                filter=self.search_filter,
                 sort={"$vector": query},
                 limit=k,
                 include_similarity=True,
             )
 
-            # Extract IDs from results
             return [int(doc["_id"]) for doc in results]
         except Exception:
             log.exception("Error searching embeddings")

@@ -20,6 +20,10 @@ WAITING_FOR_REFRESH_SEC: Final[int] = 30
 WAITING_FOR_FORCE_MERGE_SEC: Final[int] = 30
 SECONDS_WAITING_FOR_REPLICAS_TO_BE_ENABLED_SEC: Final[int] = 30
 
+# When id_col_name is "_id", range queries are unsupported on that metadata field.
+# We store the numeric ID in this auxiliary field for range filtering.
+NUMERIC_ID_FILTER_FIELD: Final[str] = "id_num"
+
 # Central registry for version-dependent OpenSearch index settings.
 # Add new rules here to automatically support future versions.
 VERSION_SPECIFIC_SETTING_RULES = [
@@ -118,6 +122,10 @@ class BulkInsertManager:
             other_data = {vector_col_name: embeddings[i]}
             if with_scalar_labels and labels_data:
                 other_data[label_col_name] = labels_data[i]
+            # When using _id, also store the numeric ID in a regular field so
+            # range queries work (OpenSearch _id does not support range queries).
+            if id_col_name == "_id":
+                other_data[NUMERIC_ID_FILTER_FIELD] = metadata[i]
             insert_data.append(other_data)
         return insert_data
 
@@ -354,9 +362,13 @@ class OSSOpenSearch(VectorDB):
         # Build properties mapping, excluding _id which is automatically handled by OpenSearch
         properties = {}
 
-        # Only add id field to properties if it's not the special _id field
+        # Only add id field to properties if it's not the special _id field.
+        # When using _id, also create NUMERIC_ID_FILTER_FIELD for range query support
+        # (_id is a string metadata field that does not support range queries).
         if self.id_col_name != "_id":
             properties[self.id_col_name] = {"type": "integer", "store": True}
+        else:
+            properties[NUMERIC_ID_FILTER_FIELD] = {"type": "integer"}
 
         properties[self.label_col_name] = {"type": "keyword"}
         properties[self.vector_col_name] = self._build_vector_field_mapping()
@@ -619,7 +631,9 @@ class OSSOpenSearch(VectorDB):
         if filters.type == FilterOp.NonFilter:
             self.filter = None
         elif filters.type == FilterOp.NumGE:
-            self.filter = {"range": {self.id_col_name: {"gt": filters.int_value}}}
+            # _id does not support range queries; use the auxiliary numeric field instead.
+            range_field = NUMERIC_ID_FILTER_FIELD if self.id_col_name == "_id" else self.id_col_name
+            self.filter = {"range": {range_field: {"gt": filters.int_value}}}
         elif filters.type == FilterOp.StrEqual:
             self.filter = {"term": {self.label_col_name: filters.label_value}}
             if self.case_config.use_routing:
